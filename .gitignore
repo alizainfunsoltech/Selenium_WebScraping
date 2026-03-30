@@ -1,0 +1,15 @@
+# Virtual env
+venv/
+
+# IDE
+.idea/
+
+# Python
+__pycache__/
+*.pyc
+
+# CSV / data files
+*.csv
+
+# temp files
+.~lock.*

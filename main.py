@@ -1,114 +1,87 @@
+import asyncio
+import aiohttp
 import csv
-import time
-from selenium import webdriver
-from selenium.webdriver.common.by import By
-from selenium.webdriver.chrome.service import Service
-from webdriver_manager.chrome import ChromeDriverManager
+from bs4 import BeautifulSoup
 from urllib.parse import urljoin
+import re
 
-# ================= SETUP =================
-
-driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()))
-driver.get("http://books.toscrape.com")
-
-BASE_URL = "http://books.toscrape.com/"
+BASE_URL = "https://books.toscrape.com/"
 
 # ================= CSV =================
-
-file = open("books_selenium.csv", "w", newline="", encoding="utf-8")
+file = open("books_async.csv", "w", newline="", encoding="utf-8")
 writer = csv.writer(file)
-
 writer.writerow([
     "Title", "Price", "Rating", "Stock",
     "UPC", "Category", "Description", "Image"
 ])
+semaphore = asyncio.Semaphore(20)
 
-# ================= SCRAPER =================
+# ================= FETCH PRODUCT =================
+async def fetch_product(session, url):
+    async with semaphore:
+        async with session.get(url) as response:
+            html = await response.text()
+            soup = BeautifulSoup(html, "html.parser")
+            try:
+                title = soup.find("h1").text
+                price = soup.find("p", class_="price_color").text
+                stock_text = soup.find("p", class_="availability").text
+                stock = int(re.search(r'\d+', stock_text).group())
+                rating = soup.find("p", class_="star-rating")["class"][1]
+                desc_tag = soup.find("div", id="product_description")
+                description = desc_tag.find_next_sibling("p").text if desc_tag else ""
+                rows = soup.select("table tr")
+                upc = ""
+                for row in rows:
+                    if row.th.text == "UPC":
+                        upc = row.td.text
+                breadcrumbs = soup.select(".breadcrumb li a")
+                category = breadcrumbs[2].text if len(breadcrumbs) > 2 else ""
+                image = soup.select_one(".item img")["src"]
+                image = urljoin(BASE_URL, image)
+                print(f"{title}")
+                return [
+                    title, price, rating, stock,
+                    upc, category, description, image
+                ]
 
-page_count = 0
+            except Exception as e:
+                print("Error:", e)
+                return None
 
-while page_count < 2:
-    page_count += 1
+# ================= GET ALL LINKS =================
+async def get_all_links(session):
+    page_url = BASE_URL
+    all_links = []
+    while True:
+        print(f"Fetching page: {page_url}")
+        async with session.get(page_url) as response:
+            html = await response.text()
+            soup = BeautifulSoup(html, "html.parser")
+            links = [
+                urljoin(page_url, a["href"])
+                for a in soup.select(".product_pod h3 a")
+            ]
+            all_links.extend(links)
+            next_btn = soup.select_one(".next a")
+            if next_btn:
+                page_url = urljoin(page_url, next_btn["href"])
+            else:
+                break
+    return all_links
 
-time.sleep(2)
-current_page = driver.current_url
+# ================= MAIN =================
+async def main():
+    async with aiohttp.ClientSession() as session:
+        all_links = await get_all_links(session)
+        print(f"Total products: {len(all_links)}")
+        tasks = [fetch_product(session, link) for link in all_links]
+        results = await asyncio.gather(*tasks)
+        for row in results:
+            if row:
+                writer.writerow(row)
 
-# GET PRODUCTS
-books = driver.find_elements(By.CLASS_NAME, "product_pod")
-links = []
-
-# COLLECT LINKS
-for book in books:
-    link = book.find_element(By.TAG_NAME, "a").get_attribute("href")
-    links.append(link)
-
-# LOOP PRODUCTS
-for link in links:
-    driver.get(link)
-    time.sleep(2)
-
-    try:
-        # BASIC
-        title = driver.find_element(By.TAG_NAME, "h1").text
-        price = driver.find_element(By.CLASS_NAME, "price_color").text
-        stock = driver.find_element(By.CLASS_NAME, "instock").text.strip()
-
-        # RATING
-        rating = driver.find_element(By.CLASS_NAME, "star-rating").get_attribute("class")
-        rating = rating.replace("star-rating", "").strip()
-
-        # DESCRIPTION
-        try:
-            description = driver.find_element(By.ID, "product_description") \
-                .find_element(By.XPATH, "following-sibling::p").text
-        except:
-            description = ""
-
-        # UPC
-        rows = driver.find_elements(By.XPATH, "//table//tr")
-        upc = ""
-
-        for row in rows:
-            key = row.find_element(By.TAG_NAME, "th").text
-            value = row.find_element(By.TAG_NAME, "td").text
-            if key == "UPC":
-                upc = value
-
-        # CATEGORY
-        try:
-            category = driver.find_elements(By.CSS_SELECTOR, ".breadcrumb li a")[2].text
-        except:
-            category = ""
-
-        # IMAGE
-        image = driver.find_element(By.CSS_SELECTOR, ".item img").get_attribute("src")
-        image = urljoin(BASE_URL, image)
-
-        # SAVE
-        writer.writerow([
-            title, price, rating, stock,
-            upc, category, description, image
-        ])
-
-        print(f"Saved: {title}")
-
-    except Exception as e:
-        print("Error:", e)
-
-    # GO BACK TO LIST PAGE
-    driver.get(current_page)
-    time.sleep(1)
-
-    # NEXT PAGE (IMPORTANT: outside product loop)
-    try:
-        next_btn = driver.find_element(By.CSS_SELECTOR, ".next a")
-        next_btn.click()
-    except:
-        break
-
-# ================= CLOSE =================
-
+# ================= RUN =================
+asyncio.run(main())
 file.close()
-driver.quit()
-
-print("✅ Done! Data saved in books_selenium.csv")
+print("Done! All pages scraped.")
